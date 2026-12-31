@@ -7,8 +7,9 @@ LingoDotDevEngine implementation for Python SDK - Async version with httpx
 import asyncio
 import logging
 import random
+
+import json
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urljoin
 
 import httpx
 from nanoid import generate
@@ -19,19 +20,30 @@ class EngineConfig(BaseModel):
     """Configuration for the LingoDotDevEngine"""
 
     api_key: str
-    api_url: str = "https://engine.lingo.dev"
+    engine_id: Optional[str] = None
+    api_url: str = "https://api.lingo.dev"
     batch_size: int = Field(default=25, ge=1, le=250)
     ideal_batch_item_size: int = Field(default=250, ge=1, le=2500)
     retry_max_attempts: int = Field(default=3, ge=0, le=10)
     retry_base_delay: float = Field(default=1.0, ge=0.1, le=10.0)
     retry_max_timeout: float = Field(default=60.0, ge=1.0, le=300.0)
 
+    @validator("engine_id", pre=True, always=True)
+    @classmethod
+    def validate_engine_id(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        stripped = v.strip()
+        if not stripped:
+            return None
+        return stripped
+
     @validator("api_url")
     @classmethod
     def validate_api_url(cls, v: str) -> str:
         if not v.startswith(("http://", "https://")):
             raise ValueError("API URL must be a valid HTTP/HTTPS URL")
-        return v
+        return v.rstrip("/")
 
 
 class LocalizationParams(BaseModel):
@@ -59,6 +71,7 @@ class LingoDotDevEngine:
         """
         self.config = EngineConfig(**config)
         self._client: Optional[httpx.AsyncClient] = None
+        self._session_id: str = generate()
 
     async def __aenter__(self):
         """Async context manager entry"""
@@ -75,7 +88,7 @@ class LingoDotDevEngine:
             self._client = httpx.AsyncClient(
                 headers={
                     "Content-Type": "application/json; charset=utf-8",
-                    "Authorization": f"Bearer {self.config.api_key}",
+                    "X-API-Key": self.config.api_key,
                 },
                 timeout=60.0,
             )
@@ -88,33 +101,35 @@ class LingoDotDevEngine:
     def _should_retry_response(self, response: httpx.Response) -> bool:
         """
         Determine if a response should be retried.
-        
+
         Args:
             response: The HTTP response to evaluate
-            
+
         Returns:
             True if the response indicates a retryable error, False otherwise
         """
         # Retry on server errors (5xx) and rate limiting (429)
         return response.status_code >= 500 or response.status_code == 429
 
-    def _calculate_retry_delay(self, attempt: int, response: Optional[httpx.Response]) -> float:
+    def _calculate_retry_delay(
+        self, attempt: int, response: Optional[httpx.Response]
+    ) -> float:
         """
         Calculate delay for next retry attempt using exponential backoff with jitter.
-        
+
         Args:
             attempt: The current attempt number (0-based)
             response: The HTTP response (if available) to check for Retry-After header
-            
+
         Returns:
             Delay in seconds before next retry attempt
         """
         # Base exponential backoff: base_delay * (2 ^ attempt)
-        base_delay = self.config.retry_base_delay * (2 ** attempt)
-        
+        base_delay = self.config.retry_base_delay * (2**attempt)
+
         # Handle 429 Retry-After header
         if response and response.status_code == 429:
-            retry_after = response.headers.get('retry-after')
+            retry_after = response.headers.get("retry-after")
             if retry_after:
                 try:
                     retry_after_seconds = float(retry_after)
@@ -122,83 +137,132 @@ class LingoDotDevEngine:
                 except ValueError:
                     # Invalid retry-after header, use exponential backoff
                     pass
-        
+
         # Add jitter (0-10% of calculated delay) to prevent thundering herd
         jitter = random.uniform(0, 0.1 * base_delay)
         return base_delay + jitter
 
     async def _make_request_with_retry(
-        self, url: str, request_data: Dict[str, Any]
+        self, url: str, request_data: Optional[Dict[str, Any]]
     ) -> httpx.Response:
         """
         Make HTTP request with exponential backoff retry logic.
-        
+
         Args:
             url: The URL to make the request to
-            request_data: The JSON data to send in the request
-            
+            request_data: JSON for POST, or None for GET
+
         Returns:
             The HTTP response from the successful request
-            
+
         Raises:
             RuntimeError: When all retry attempts are exhausted or timeout exceeded
         """
         await self._ensure_client()
         assert self._client is not None  # Type guard for mypy
-        
+
         import time
+
         start_time = time.time()
         last_exception = None
         logger = logging.getLogger(__name__)
         timeout_exceeded = False
-        
+
         for attempt in range(self.config.retry_max_attempts + 1):
             try:
-                response = await self._client.post(url, json=request_data)
-                
+                if request_data is None:
+                    response = await self._client.get(url)
+                else:
+                    response = await self._client.post(url, json=request_data)
+
                 # Check if response should be retried
-                if self._should_retry_response(response) and attempt < self.config.retry_max_attempts:
+                if (
+                    self._should_retry_response(response)
+                    and attempt < self.config.retry_max_attempts
+                ):
                     delay = self._calculate_retry_delay(attempt, response)
-                    
+
                     # Check if delay would exceed total timeout
                     elapsed_time = time.time() - start_time
                     if elapsed_time + delay > self.config.retry_max_timeout:
-                        logger.debug(f"Retry timeout would be exceeded, stopping retries after {elapsed_time:.1f}s")
+                        logger.debug(
+                            f"Retry timeout would be exceeded, stopping retries after {elapsed_time:.1f}s"
+                        )
                         timeout_exceeded = True
                         break
-                    
-                    logger.debug(f"Request failed with status {response.status_code}, retrying in {delay:.1f}s (attempt {attempt + 1}/{self.config.retry_max_attempts + 1})")
+
+                    logger.debug(
+                        f"Request failed with status {response.status_code}, retrying in {delay:.1f}s (attempt {attempt + 1}/{self.config.retry_max_attempts + 1})"
+                    )
                     await asyncio.sleep(delay)
                     continue
-                    
+
                 if attempt > 0:
                     logger.debug(f"Request succeeded after {attempt + 1} attempts")
                 return response
-                
+
             except httpx.RequestError as e:
                 last_exception = e
                 if attempt < self.config.retry_max_attempts:
                     delay = self._calculate_retry_delay(attempt, None)
-                    
+
                     # Check if delay would exceed total timeout
                     elapsed_time = time.time() - start_time
                     if elapsed_time + delay > self.config.retry_max_timeout:
-                        logger.debug(f"Retry timeout would be exceeded, stopping retries after {elapsed_time:.1f}s")
+                        logger.debug(
+                            f"Retry timeout would be exceeded, stopping retries after {elapsed_time:.1f}s"
+                        )
                         timeout_exceeded = True
                         break
-                    
-                    logger.debug(f"Request failed with {type(e).__name__}: {e}, retrying in {delay:.1f}s (attempt {attempt + 1}/{self.config.retry_max_attempts + 1})")
+
+                    logger.debug(
+                        f"Request failed with {type(e).__name__}: {e}, retrying in {delay:.1f}s (attempt {attempt + 1}/{self.config.retry_max_attempts + 1})"
+                    )
                     await asyncio.sleep(delay)
                     continue
                 break
-        
+
         # All retries exhausted or timeout exceeded
         total_attempts = attempt + 1
         elapsed_time = time.time() - start_time
         if timeout_exceeded:
-            raise RuntimeError(f"Request failed after {elapsed_time:.1f}s (timeout exceeded): {last_exception}")
+            raise RuntimeError(
+                f"Request failed after {elapsed_time:.1f}s (timeout exceeded): {last_exception}"
+            )
         else:
-            raise RuntimeError(f"Request failed after {total_attempts} attempts: {last_exception}")
+            raise RuntimeError(
+                f"Request failed after {total_attempts} attempts: {last_exception}"
+            )
+
+    @staticmethod
+    def _truncate_response(text: str, max_length: int = 200) -> str:
+        """Truncate response text for error messages"""
+        if len(text) > max_length:
+            return text[:max_length] + "..."
+        return text
+
+    @staticmethod
+    def _safe_parse_json(response: httpx.Response) -> Dict[str, Any]:
+        """
+        Safely parse JSON response, handling HTML error pages gracefully.
+
+        Args:
+            response: The httpx response object
+
+        Returns:
+            Parsed JSON as a dictionary
+
+        Raises:
+            RuntimeError: If the response cannot be parsed as JSON
+        """
+        try:
+            return response.json()
+        except json.JSONDecodeError:
+            preview = LingoDotDevEngine._truncate_response(response.text)
+            raise RuntimeError(
+                f"Failed to parse API response as JSON (status {response.status_code}). "
+                f"This may indicate a gateway or proxy error. Response: {preview}"
+            )
 
     async def _localize_raw(
         self,
@@ -223,7 +287,6 @@ class LingoDotDevEngine:
         """
         await self._ensure_client()
         chunked_payload = self._extract_payload_chunks(payload)
-        workflow_id = generate()
 
         if concurrent and not progress_callback:
             # Process chunks concurrently for better performance
@@ -233,7 +296,6 @@ class LingoDotDevEngine:
                     params.source_locale,
                     params.target_locale,
                     {"data": chunk, "reference": params.reference},
-                    workflow_id,
                     params.fast or False,
                 )
                 tasks.append(task)
@@ -249,7 +311,6 @@ class LingoDotDevEngine:
                     params.source_locale,
                     params.target_locale,
                     {"data": chunk, "reference": params.reference},
-                    workflow_id,
                     params.fast or False,
                 )
 
@@ -271,7 +332,6 @@ class LingoDotDevEngine:
         source_locale: Optional[str],
         target_locale: str,
         payload: Dict[str, Any],
-        workflow_id: str,
         fast: bool,
     ) -> Dict[str, str]:
         """
@@ -281,7 +341,6 @@ class LingoDotDevEngine:
             source_locale: Source locale
             target_locale: Target locale
             payload: Payload containing the chunk to be localized
-            workflow_id: Workflow ID for tracking
             fast: Whether to use fast mode
 
         Returns:
@@ -289,14 +348,17 @@ class LingoDotDevEngine:
         """
         await self._ensure_client()
         assert self._client is not None  # Type guard for mypy
-        url = urljoin(self.config.api_url, "/i18n")
 
-        request_data = {
-            "params": {"workflowId": workflow_id, "fast": fast},
-            "locale": {"source": source_locale, "target": target_locale},
+        url = f"{self.config.api_url}/process/localize"
+        request_data: Dict[str, Any] = {
+            "params": {"fast": fast},
+            "sourceLocale": source_locale,
+            "targetLocale": target_locale,
             "data": payload["data"],
+            "sessionId": self._session_id,
         }
-
+        if self.config.engine_id:
+            request_data["engineId"] = self.config.engine_id
         if payload.get("reference"):
             request_data["reference"] = payload["reference"]
 
@@ -304,19 +366,23 @@ class LingoDotDevEngine:
             response = await self._make_request_with_retry(url, request_data)
 
             if not response.is_success:
+                response_preview = self._truncate_response(response.text)
                 if 500 <= response.status_code < 600:
                     raise RuntimeError(
                         f"Server error ({response.status_code}): {response.reason_phrase}. "
-                        f"{response.text}. This may be due to temporary service issues."
+                        f"This may be due to temporary service issues. Response: {response_preview}"
                     )
                 elif response.status_code == 400:
                     raise ValueError(
-                        f"Invalid request ({response.status_code}): {response.reason_phrase}"
+                        f"Invalid request ({response.status_code}): {response.reason_phrase}. "
+                        f"Response: {response_preview}"
                     )
                 else:
-                    raise RuntimeError(response.text)
+                    raise RuntimeError(
+                        f"Request failed ({response.status_code}): {response_preview}"
+                    )
 
-            json_response = response.json()
+            json_response = self._safe_parse_json(response)
 
             # Handle streaming errors
             if not json_response.get("data") and json_response.get("error"):
@@ -540,22 +606,25 @@ class LingoDotDevEngine:
 
         await self._ensure_client()
         assert self._client is not None  # Type guard for mypy
-        url = urljoin(self.config.api_url, "/recognize")
+
+        url = f"{self.config.api_url}/process/recognize"
 
         try:
             response = await self._make_request_with_retry(url, {"text": text})
 
             if not response.is_success:
+                response_preview = self._truncate_response(response.text)
                 if 500 <= response.status_code < 600:
                     raise RuntimeError(
                         f"Server error ({response.status_code}): {response.reason_phrase}. "
-                        "This may be due to temporary service issues."
+                        f"This may be due to temporary service issues. Response: {response_preview}"
                     )
                 raise RuntimeError(
-                    f"Error recognizing locale: {response.reason_phrase}"
+                    f"Error recognizing locale ({response.status_code}): {response.reason_phrase}. "
+                    f"Response: {response_preview}"
                 )
 
-            json_response = response.json()
+            json_response = self._safe_parse_json(response)
             return json_response.get("locale") or ""
 
         except httpx.RequestError as e:
@@ -570,20 +639,22 @@ class LingoDotDevEngine:
         """
         await self._ensure_client()
         assert self._client is not None  # Type guard for mypy
-        url = urljoin(self.config.api_url, "/whoami")
+
+        url = f"{self.config.api_url}/users/me"
 
         try:
-            response = await self._make_request_with_retry(url, {})
+            response = await self._make_request_with_retry(url, None)
 
             if response.is_success:
-                payload = response.json()
+                payload = self._safe_parse_json(response)
                 if payload.get("email"):
                     return {"email": payload["email"], "id": payload["id"]}
 
             if 500 <= response.status_code < 600:
+                response_preview = self._truncate_response(response.text)
                 raise RuntimeError(
                     f"Server error ({response.status_code}): {response.reason_phrase}. "
-                    "This may be due to temporary service issues."
+                    f"This may be due to temporary service issues. Response: {response_preview}"
                 )
 
             return None
@@ -621,7 +692,8 @@ class LingoDotDevEngine:
         api_key: str,
         target_locale: str,
         source_locale: Optional[str] = None,
-        api_url: str = "https://engine.lingo.dev",
+        engine_id: Optional[str] = None,
+        api_url: str = "https://api.lingo.dev",
         fast: bool = True,
     ) -> Any:
         """
@@ -633,6 +705,7 @@ class LingoDotDevEngine:
             api_key: Your Lingo.dev API key
             target_locale: Target language code (e.g., 'es', 'fr')
             source_locale: Source language code (optional, auto-detected if None)
+            engine_id: Optional engine ID for the API
             api_url: API endpoint URL
             fast: Enable fast mode for quicker translations
 
@@ -644,6 +717,7 @@ class LingoDotDevEngine:
             result = await LingoDotDevEngine.quick_translate(
                 "Hello world",
                 "your-api-key",
+                "your-engine-id",
                 "es"
             )
 
@@ -651,13 +725,16 @@ class LingoDotDevEngine:
             result = await LingoDotDevEngine.quick_translate(
                 {"greeting": "Hello", "farewell": "Goodbye"},
                 "your-api-key",
+                "your-engine-id",
                 "es"
             )
         """
-        config = {
+        config: Dict[str, Any] = {
             "api_key": api_key,
             "api_url": api_url,
         }
+        if engine_id:
+            config["engine_id"] = engine_id
 
         async with cls(config) as engine:
             params = {
@@ -680,7 +757,8 @@ class LingoDotDevEngine:
         api_key: str,
         target_locales: List[str],
         source_locale: Optional[str] = None,
-        api_url: str = "https://engine.lingo.dev",
+        engine_id: Optional[str] = None,
+        api_url: str = "https://api.lingo.dev",
         fast: bool = True,
     ) -> List[Any]:
         """
@@ -692,6 +770,7 @@ class LingoDotDevEngine:
             api_key: Your Lingo.dev API key
             target_locales: List of target language codes (e.g., ['es', 'fr', 'de'])
             source_locale: Source language code (optional, auto-detected if None)
+            engine_id: Optional engine ID for the API
             api_url: API endpoint URL
             fast: Enable fast mode for quicker translations
 
@@ -706,10 +785,12 @@ class LingoDotDevEngine:
             )
             # Results: ["Hola mundo", "Bonjour le monde", "Hallo Welt"]
         """
-        config = {
+        config: Dict[str, Any] = {
             "api_key": api_key,
             "api_url": api_url,
         }
+        if engine_id:
+            config["engine_id"] = engine_id
 
         async with cls(config) as engine:
             if isinstance(content, str):

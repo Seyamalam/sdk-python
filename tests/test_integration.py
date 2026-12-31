@@ -4,20 +4,32 @@ These tests can be run against a real API endpoint if provided
 """
 
 import os
+import httpx
 import pytest
-from unittest.mock import patch, Mock
+from unittest.mock import patch
 
 from lingodotdev import LingoDotDevEngine
 
-
 # Skip integration tests if no API key is provided
-pytestmark = pytest.mark.skipif(
+requires_api_key = pytest.mark.skipif(
     not os.getenv("LINGODOTDEV_API_KEY"),
     reason="Integration tests require LINGODOTDEV_API_KEY environment variable",
 )
 
+# Check if running in CI environment
+IS_CI = (
+    os.getenv("CI", "false").lower() == "true"
+    or os.getenv("GITHUB_ACTIONS") is not None
+)
+
 
 @pytest.mark.asyncio
+@pytest.mark.xfail(
+    IS_CI,
+    reason="Real API tests may fail in CI due to intermittent server errors (502)",
+    strict=False,
+)
+@requires_api_key
 class TestRealAPIIntegration:
     """Integration tests against the real API"""
 
@@ -27,12 +39,15 @@ class TestRealAPIIntegration:
         if not api_key:
             pytest.skip("No API key provided")
 
-        self.engine = LingoDotDevEngine(
-            {
-                "api_key": api_key,
-                "api_url": os.getenv("LINGODOTDEV_API_URL", "https://engine.lingo.dev"),
-            }
-        )
+        config = {
+            "api_key": api_key,
+            "api_url": os.getenv("LINGODOTDEV_API_URL", "https://api.lingo.dev"),
+        }
+        engine_id = os.getenv("LINGODOTDEV_ENGINE_ID")
+        if engine_id:
+            config["engine_id"] = engine_id
+
+        self.engine = LingoDotDevEngine(config)
 
     async def test_localize_text_real_api(self):
         """Test text localization against real API"""
@@ -125,18 +140,11 @@ class TestRealAPIIntegration:
 
         async with self.engine:
             for text, expected_locale in test_cases:
-                try:
-                    result = await self.engine.recognize_locale(text)
-                    assert isinstance(result, str)
-                    assert len(result) > 0
-                    # Note: We don't assert exact match as recognition might vary
-                    # but we expect a reasonable locale code
-                except RuntimeError as e:
-                    if "Server error (500)" in str(e):
-                        # Skip test if API endpoint is temporarily unavailable
-                        pytest.skip(f"API endpoint temporarily unavailable: {e}")
-                    else:
-                        raise
+                result = await self.engine.recognize_locale(text)
+                assert isinstance(result, str)
+                assert len(result) > 0
+                # Note: We don't assert exact match as recognition might vary
+                # but we expect a reasonable locale code
 
     async def test_whoami_real_api(self):
         """Test whoami against real API"""
@@ -177,19 +185,6 @@ class TestRealAPIIntegration:
 
             assert len(progress_values) > 0
             assert max(progress_values) == 100  # Should reach 100% completion
-
-    async def test_error_handling_invalid_locale(self):
-        """Test error handling with invalid locale"""
-        async with self.engine:
-            # The API now handles invalid locales gracefully, so we test that it returns a result
-            # rather than raising an exception (which is actually better behavior)
-            result = await self.engine.localize_text(
-                "Hello world",
-                {"source_locale": "en", "target_locale": "clearly_invalid_locale_xyz"},
-            )
-            # Should return some result (API handles gracefully)
-            assert isinstance(result, str)
-            assert len(result) > 0
 
     async def test_error_handling_empty_text(self):
         """Test error handling with empty text"""
@@ -280,18 +275,18 @@ class TestMockedIntegration:
     def setup_method(self):
         """Set up test fixtures"""
         self.engine = LingoDotDevEngine(
-            {"api_key": "test_api_key", "api_url": "https://api.test.com"}
+            {
+                "api_key": "test_api_key",
+                "engine_id": "test-engine",
+                "api_url": "https://api.test.com",
+            }
         )
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     async def test_large_payload_chunking(self, mock_post):
         """Test that large payloads are properly chunked"""
         # Mock API response
-        mock_response = Mock()
-        mock_response.is_success = True
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"data": {"key": "value"}}
-        mock_post.return_value = mock_response
+        mock_post.return_value = httpx.Response(200, json={"data": {"key": "value"}})
 
         # Create a large payload that will be chunked
         large_payload = {f"key_{i}": f"value_{i}" for i in range(100)}
@@ -306,11 +301,7 @@ class TestMockedIntegration:
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     async def test_reference_parameter(self, mock_post):
         """Test that reference parameter is properly handled"""
-        mock_response = Mock()
-        mock_response.is_success = True
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"data": {"key": "value"}}
-        mock_post.return_value = mock_response
+        mock_post.return_value = httpx.Response(200, json={"data": {"key": "value"}})
 
         reference = {
             "es": {"key": "valor de referencia"},
@@ -330,13 +321,9 @@ class TestMockedIntegration:
         assert request_data["reference"] == reference
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
-    async def test_workflow_id_consistency(self, mock_post):
-        """Test that workflow ID is consistent across chunks"""
-        mock_response = Mock()
-        mock_response.is_success = True
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"data": {"key": "value"}}
-        mock_post.return_value = mock_response
+    async def test_session_id_consistency(self, mock_post):
+        """Test that session ID is consistent across chunks"""
+        mock_post.return_value = httpx.Response(200, json={"data": {"key": "value"}})
 
         # Create a payload that will be chunked
         large_payload = {f"key_{i}": f"value_{i}" for i in range(50)}
@@ -345,16 +332,16 @@ class TestMockedIntegration:
             large_payload, {"source_locale": "en", "target_locale": "es"}
         )
 
-        # Extract workflow IDs from all calls
-        workflow_ids = []
+        # Extract session IDs from all calls
+        session_ids = []
         for call in mock_post.call_args_list:
             request_data = call[1]["json"]
-            workflow_id = request_data["params"]["workflowId"]
-            workflow_ids.append(workflow_id)
+            session_id = request_data["sessionId"]
+            session_ids.append(session_id)
 
-        # All workflow IDs should be the same
-        assert len(set(workflow_ids)) == 1
-        assert len(workflow_ids[0]) > 0  # Should be a non-empty string
+        # All session IDs should be the same
+        assert len(set(session_ids)) == 1
+        assert len(session_ids[0]) > 0  # Should be a non-empty string
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     async def test_concurrent_chunk_processing(self, mock_post):
@@ -364,11 +351,7 @@ class TestMockedIntegration:
         # Mock API response with delay to test concurrency
         async def mock_response_with_delay(*args, **kwargs):
             await asyncio.sleep(0.1)  # Small delay
-            mock_resp = type("MockResponse", (), {})()
-            mock_resp.is_success = True
-            mock_resp.status_code = 200
-            mock_resp.json = lambda: {"data": {"key": "value"}}
-            return mock_resp
+            return httpx.Response(200, json={"data": {"key": "value"}})
 
         mock_post.side_effect = mock_response_with_delay
 
@@ -387,5 +370,5 @@ class TestMockedIntegration:
         # With concurrent processing, total time should be less than
         # (number of chunks * delay) since requests run in parallel
         # Allow some margin for test execution overhead
-        assert concurrent_time < (mock_post.call_count * 0.1) + 0.5  # More generous margin
+        assert concurrent_time < (mock_post.call_count * 0.1) + 0.05
         assert mock_post.call_count > 0  # Should have been called

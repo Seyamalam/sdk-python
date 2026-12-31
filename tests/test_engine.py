@@ -7,6 +7,7 @@ import asyncio
 from unittest.mock import Mock, patch, AsyncMock
 
 import httpx
+
 from lingodotdev import LingoDotDevEngine
 from lingodotdev.engine import EngineConfig
 
@@ -18,6 +19,7 @@ class TestEngineConfig:
         """Test valid configuration"""
         config = EngineConfig(
             api_key="test_key",
+            engine_id="my-engine",
             api_url="https://api.test.com",
             batch_size=50,
             ideal_batch_item_size=500,
@@ -25,6 +27,7 @@ class TestEngineConfig:
             retry_base_delay=2.0,
         )
         assert config.api_key == "test_key"
+        assert config.engine_id == "my-engine"
         assert config.api_url == "https://api.test.com"
         assert config.batch_size == 50
         assert config.ideal_batch_item_size == 500
@@ -33,43 +36,285 @@ class TestEngineConfig:
 
     def test_default_values(self):
         """Test default configuration values"""
-        config = EngineConfig(api_key="test_key")
-        assert config.api_url == "https://engine.lingo.dev"
+        config = EngineConfig(api_key="test_key", engine_id="my-engine")
+        assert config.api_url == "https://api.lingo.dev"
         assert config.batch_size == 25
         assert config.ideal_batch_item_size == 250
         assert config.retry_max_attempts == 3
         assert config.retry_base_delay == 1.0
 
+    def test_engine_id_optional(self):
+        """Test that engine_id is optional and defaults to None"""
+        config = EngineConfig(api_key="test_key")
+        assert config.engine_id is None
+
+    def test_engine_id_empty_string_becomes_none(self):
+        """Test that empty engine_id becomes None"""
+        config = EngineConfig(api_key="test_key", engine_id="")
+        assert config.engine_id is None
+
+    def test_engine_id_whitespace_becomes_none(self):
+        """Test that whitespace-only engine_id becomes None"""
+        config = EngineConfig(api_key="test_key", engine_id="  ")
+        assert config.engine_id is None
+
+    def test_engine_id_stripped(self):
+        """Test that engine_id is stripped of whitespace"""
+        config = EngineConfig(api_key="test_key", engine_id=" eng_123 ")
+        assert config.engine_id == "eng_123"
+
     def test_invalid_api_url(self):
         """Test invalid API URL validation"""
         with pytest.raises(ValueError, match="API URL must be a valid HTTP/HTTPS URL"):
-            EngineConfig(api_key="test_key", api_url="invalid_url")
+            EngineConfig(api_key="test_key", engine_id="eng", api_url="invalid_url")
+
+    def test_api_url_trailing_slash_stripped(self):
+        """Test that trailing slash is stripped from api_url"""
+        config = EngineConfig(
+            api_key="test_key", engine_id="eng", api_url="https://custom.api.com/"
+        )
+        assert config.api_url == "https://custom.api.com"
 
     def test_invalid_batch_size(self):
         """Test invalid batch size validation"""
         with pytest.raises(ValueError):
-            EngineConfig(api_key="test_key", batch_size=0)
+            EngineConfig(api_key="test_key", engine_id="eng", batch_size=0)
 
         with pytest.raises(ValueError):
-            EngineConfig(api_key="test_key", batch_size=300)
+            EngineConfig(api_key="test_key", engine_id="eng", batch_size=300)
 
     def test_invalid_ideal_batch_item_size(self):
         """Test invalid ideal batch item size validation"""
         with pytest.raises(ValueError):
-            EngineConfig(api_key="test_key", ideal_batch_item_size=0)
+            EngineConfig(api_key="test_key", engine_id="eng", ideal_batch_item_size=0)
 
         with pytest.raises(ValueError):
-            EngineConfig(api_key="test_key", ideal_batch_item_size=3000)
+            EngineConfig(
+                api_key="test_key", engine_id="eng", ideal_batch_item_size=3000
+            )
+
+
+class TestErrorHandling:
+    """Test error handling utilities for non-JSON responses (e.g., 502 HTML errors)"""
+
+    def test_truncate_response_short_text(self):
+        """Test that short responses are not truncated"""
+        short_text = "Short error message"
+        result = LingoDotDevEngine._truncate_response(short_text)
+        assert result == short_text
+
+    def test_truncate_response_long_text(self):
+        """Test that long responses are truncated with ellipsis"""
+        long_text = "x" * 300
+        result = LingoDotDevEngine._truncate_response(long_text)
+        assert len(result) == 203  # 200 chars + "..."
+        assert result.endswith("...")
+
+    def test_truncate_response_custom_max_length(self):
+        """Test truncation with custom max length"""
+        text = "x" * 100
+        result = LingoDotDevEngine._truncate_response(text, max_length=50)
+        assert len(result) == 53  # 50 chars + "..."
+        assert result.endswith("...")
+
+    def test_truncate_response_exact_length(self):
+        """Test text exactly at max length is not truncated"""
+        text = "x" * 200
+        result = LingoDotDevEngine._truncate_response(text, max_length=200)
+        assert result == text
+        assert not result.endswith("...")
+
+    def test_safe_parse_json_valid_json(self):
+        """Test parsing valid JSON response"""
+        mock_response = Mock(spec=httpx.Response)
+        mock_response.json.return_value = {"data": "test"}
+
+        result = LingoDotDevEngine._safe_parse_json(mock_response)
+        assert result == {"data": "test"}
+
+    def test_safe_parse_json_html_response(self):
+        """Test handling HTML response (like 502 error page)"""
+        import json as json_module
+
+        # Use a large HTML body (>200 chars) to test truncation
+        html_body = """<!DOCTYPE html>
+<html>
+<head><title>502 Bad Gateway</title></head>
+<body>
+<center><h1>502 Bad Gateway</h1></center>
+<p>The server encountered a temporary error and could not complete your request.</p>
+<p>Please try again in a few moments. If the problem persists, contact support.</p>
+<hr><center>nginx/1.18.0 (Ubuntu)</center>
+</body>
+</html>"""
+        mock_response = Mock(spec=httpx.Response)
+        mock_response.json.side_effect = json_module.JSONDecodeError(
+            "Expecting value", html_body, 0
+        )
+        mock_response.text = html_body
+        mock_response.status_code = 502
+
+        with pytest.raises(RuntimeError) as exc_info:
+            LingoDotDevEngine._safe_parse_json(mock_response)
+
+        error_msg = str(exc_info.value)
+        assert "Failed to parse API response as JSON" in error_msg
+        assert "status 502" in error_msg
+        assert "gateway or proxy error" in error_msg
+        # Verify HTML is truncated (original is ~400 chars, should be truncated to 200 + ...)
+        assert "..." in error_msg
+        assert len(error_msg) < len(html_body) + 150
+
+    def test_safe_parse_json_empty_response(self):
+        """Test handling empty response body"""
+        import json as json_module
+
+        mock_response = Mock(spec=httpx.Response)
+        mock_response.json.side_effect = json_module.JSONDecodeError(
+            "Expecting value", "", 0
+        )
+        mock_response.text = ""
+        mock_response.status_code = 500
+
+        with pytest.raises(RuntimeError) as exc_info:
+            LingoDotDevEngine._safe_parse_json(mock_response)
+
+        assert "status 500" in str(exc_info.value)
+
+    def test_safe_parse_json_malformed_json(self):
+        """Test handling malformed JSON response"""
+        import json as json_module
+
+        mock_response = Mock(spec=httpx.Response)
+        mock_response.json.side_effect = json_module.JSONDecodeError(
+            "Expecting value", '{"data": incomplete', 8
+        )
+        mock_response.text = '{"data": incomplete'
+        mock_response.status_code = 200
+
+        with pytest.raises(RuntimeError) as exc_info:
+            LingoDotDevEngine._safe_parse_json(mock_response)
+
+        assert "Failed to parse API response as JSON" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+class TestErrorHandlingIntegration:
+    """Integration tests for error handling with mocked HTTP responses"""
+
+    def setup_method(self):
+        """Set up test fixtures"""
+        self.config = {
+            "api_key": "test_api_key",
+            "engine_id": "test-engine",
+            "api_url": "https://api.test.com",
+        }
+        self.engine = LingoDotDevEngine(self.config)
+
+    @patch("lingodotdev.engine.httpx.AsyncClient.post")
+    async def test_localize_chunk_502_html_response(self, mock_post):
+        """Test that 502 with HTML body raises clean RuntimeError"""
+        html_body = "<html><body><h1>502 Bad Gateway</h1></body></html>"
+        mock_response = Mock()
+        mock_response.is_success = False
+        mock_response.status_code = 502
+        mock_response.reason_phrase = "Bad Gateway"
+        mock_response.text = html_body
+        mock_post.return_value = mock_response
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await self.engine._localize_chunk(
+                "en", "es", {"data": {"key": "value"}}, False
+            )
+
+        error_msg = str(exc_info.value)
+        assert "Server error (502)" in error_msg
+        assert "Bad Gateway" in error_msg
+        assert "temporary service issues" in error_msg
+
+    @patch("lingodotdev.engine.httpx.AsyncClient.post")
+    async def test_localize_chunk_success_but_html_response(self, mock_post):
+        """Test handling when server returns 200 but with HTML body (edge case)"""
+        import json as json_module
+
+        mock_response = Mock()
+        mock_response.is_success = True
+        mock_response.status_code = 200
+        mock_response.json.side_effect = json_module.JSONDecodeError(
+            "Expecting value", "<html>Unexpected HTML</html>", 0
+        )
+        mock_response.text = "<html>Unexpected HTML</html>"
+        mock_post.return_value = mock_response
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await self.engine._localize_chunk(
+                "en", "es", {"data": {"key": "value"}}, False
+            )
+
+        assert "Failed to parse API response as JSON" in str(exc_info.value)
+
+    @patch("lingodotdev.engine.httpx.AsyncClient.post")
+    async def test_recognize_locale_502_html_response(self, mock_post):
+        """Test recognize_locale handles 502 HTML gracefully"""
+        mock_response = Mock()
+        mock_response.is_success = False
+        mock_response.status_code = 502
+        mock_response.reason_phrase = "Bad Gateway"
+        mock_response.text = "<html><body>502 Bad Gateway</body></html>"
+        mock_post.return_value = mock_response
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await self.engine.recognize_locale("Hello world")
+
+        error_msg = str(exc_info.value)
+        assert "Server error (502)" in error_msg
+
+    @patch("lingodotdev.engine.httpx.AsyncClient.get")
+    async def test_whoami_502_html_response(self, mock_get):
+        """Test whoami handles 502 HTML gracefully"""
+        mock_response = Mock()
+        mock_response.is_success = False
+        mock_response.status_code = 502
+        mock_response.reason_phrase = "Bad Gateway"
+        mock_response.text = "<html><body>502 Bad Gateway</body></html>"
+        mock_get.return_value = mock_response
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await self.engine.whoami()
+
+        error_msg = str(exc_info.value)
+        assert "Server error (502)" in error_msg
+
+    @patch("lingodotdev.engine.httpx.AsyncClient.post")
+    async def test_error_message_truncation_in_api_call(self, mock_post):
+        """Test that large HTML error pages are truncated in error messages"""
+        large_html = "<html>" + "x" * 1000 + "</html>"
+        mock_response = Mock()
+        mock_response.is_success = False
+        mock_response.status_code = 503
+        mock_response.reason_phrase = "Service Unavailable"
+        mock_response.text = large_html
+        mock_post.return_value = mock_response
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await self.engine._localize_chunk(
+                "en", "es", {"data": {"key": "value"}}, False
+            )
+
+        error_msg = str(exc_info.value)
+        # Error message should be much shorter than the full HTML
+        assert len(error_msg) < 500
+        assert "..." in error_msg  # Truncation indicator
 
     def test_valid_retry_max_attempts(self):
         """Test valid retry_max_attempts values"""
         # Test boundary values
         config_min = EngineConfig(api_key="test_key", retry_max_attempts=0)
         assert config_min.retry_max_attempts == 0
-        
+
         config_max = EngineConfig(api_key="test_key", retry_max_attempts=10)
         assert config_max.retry_max_attempts == 10
-        
+
         # Test typical values
         config_typical = EngineConfig(api_key="test_key", retry_max_attempts=5)
         assert config_typical.retry_max_attempts == 5
@@ -79,7 +324,7 @@ class TestEngineConfig:
         # Test below minimum
         with pytest.raises(ValueError):
             EngineConfig(api_key="test_key", retry_max_attempts=-1)
-        
+
         # Test above maximum
         with pytest.raises(ValueError):
             EngineConfig(api_key="test_key", retry_max_attempts=11)
@@ -89,10 +334,10 @@ class TestEngineConfig:
         # Test boundary values
         config_min = EngineConfig(api_key="test_key", retry_base_delay=0.1)
         assert config_min.retry_base_delay == 0.1
-        
+
         config_max = EngineConfig(api_key="test_key", retry_base_delay=10.0)
         assert config_max.retry_base_delay == 10.0
-        
+
         # Test typical values
         config_typical = EngineConfig(api_key="test_key", retry_base_delay=2.5)
         assert config_typical.retry_base_delay == 2.5
@@ -102,7 +347,7 @@ class TestEngineConfig:
         # Test below minimum
         with pytest.raises(ValueError):
             EngineConfig(api_key="test_key", retry_base_delay=0.05)
-        
+
         # Test above maximum
         with pytest.raises(ValueError):
             EngineConfig(api_key="test_key", retry_base_delay=15.0)
@@ -117,18 +362,14 @@ class TestEngineConfig:
         """Test various combinations of retry configuration"""
         # High retry count with low delay
         config1 = EngineConfig(
-            api_key="test_key", 
-            retry_max_attempts=10, 
-            retry_base_delay=0.1
+            api_key="test_key", retry_max_attempts=10, retry_base_delay=0.1
         )
         assert config1.retry_max_attempts == 10
         assert config1.retry_base_delay == 0.1
-        
+
         # Low retry count with high delay
         config2 = EngineConfig(
-            api_key="test_key", 
-            retry_max_attempts=1, 
-            retry_base_delay=10.0
+            api_key="test_key", retry_max_attempts=1, retry_base_delay=10.0
         )
         assert config2.retry_max_attempts == 1
         assert config2.retry_base_delay == 10.0
@@ -138,10 +379,10 @@ class TestEngineConfig:
         # Test boundary values
         config_min = EngineConfig(api_key="test_key", retry_max_timeout=1.0)
         assert config_min.retry_max_timeout == 1.0
-        
+
         config_max = EngineConfig(api_key="test_key", retry_max_timeout=300.0)
         assert config_max.retry_max_timeout == 300.0
-        
+
         # Test default value
         config_default = EngineConfig(api_key="test_key")
         assert config_default.retry_max_timeout == 60.0
@@ -151,7 +392,7 @@ class TestEngineConfig:
         # Test below minimum
         with pytest.raises(ValueError):
             EngineConfig(api_key="test_key", retry_max_timeout=0.5)
-        
+
         # Test above maximum
         with pytest.raises(ValueError):
             EngineConfig(api_key="test_key", retry_max_timeout=400.0)
@@ -165,6 +406,7 @@ class TestLingoDotDevEngine:
         """Set up test fixtures"""
         self.config = {
             "api_key": "test_api_key",
+            "engine_id": "test-engine",
             "api_url": "https://api.test.com",
             "batch_size": 10,
             "ideal_batch_item_size": 100,
@@ -243,7 +485,7 @@ class TestLingoDotDevEngine:
         mock_post.return_value = mock_response
 
         result = await self.engine._localize_chunk(
-            "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+            "en", "es", {"data": {"key": "value"}}, False
         )
 
         assert result == {"key": "translated_value"}
@@ -261,7 +503,7 @@ class TestLingoDotDevEngine:
 
         with pytest.raises(RuntimeError, match="Server error"):
             await self.engine._localize_chunk(
-                "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+                "en", "es", {"data": {"key": "value"}}, False
             )
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
@@ -271,11 +513,12 @@ class TestLingoDotDevEngine:
         mock_response.is_success = False
         mock_response.status_code = 400
         mock_response.reason_phrase = "Bad Request"
+        mock_response.text = "Invalid parameters"
         mock_post.return_value = mock_response
 
         with pytest.raises(ValueError, match="Invalid request \\(400\\)"):
             await self.engine._localize_chunk(
-                "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+                "en", "es", {"data": {"key": "value"}}, False
             )
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
@@ -289,7 +532,7 @@ class TestLingoDotDevEngine:
 
         with pytest.raises(RuntimeError, match="Streaming error occurred"):
             await self.engine._localize_chunk(
-                "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+                "en", "es", {"data": {"key": "value"}}, False
             )
 
     @patch("lingodotdev.engine.LingoDotDevEngine._localize_raw")
@@ -393,13 +636,14 @@ class TestLingoDotDevEngine:
         mock_response.is_success = False
         mock_response.status_code = 500
         mock_response.reason_phrase = "Internal Server Error"
+        mock_response.text = "Server error details"
         mock_post.return_value = mock_response
 
         with pytest.raises(RuntimeError, match="Server error"):
             await self.engine.recognize_locale("Hello world")
 
-    @patch("lingodotdev.engine.httpx.AsyncClient.post")
-    async def test_whoami_success(self, mock_post):
+    @patch("lingodotdev.engine.httpx.AsyncClient.get")
+    async def test_whoami_success(self, mock_get):
         """Test successful whoami request"""
         mock_response = Mock()
         mock_response.is_success = True
@@ -408,45 +652,46 @@ class TestLingoDotDevEngine:
             "email": "test@example.com",
             "id": "user_123",
         }
-        mock_post.return_value = mock_response
+        mock_get.return_value = mock_response
 
         result = await self.engine.whoami()
 
         assert result == {"email": "test@example.com", "id": "user_123"}
-        mock_post.assert_called_once()
+        mock_get.assert_called_once()
 
-    @patch("lingodotdev.engine.httpx.AsyncClient.post")
-    async def test_whoami_unauthenticated(self, mock_post):
+    @patch("lingodotdev.engine.httpx.AsyncClient.get")
+    async def test_whoami_unauthenticated(self, mock_get):
         """Test whoami request when unauthenticated"""
         mock_response = Mock()
         mock_response.is_success = False
         mock_response.status_code = 401
-        mock_post.return_value = mock_response
+        mock_get.return_value = mock_response
 
         result = await self.engine.whoami()
 
         assert result is None
 
-    @patch("lingodotdev.engine.httpx.AsyncClient.post")
-    async def test_whoami_server_error(self, mock_post):
+    @patch("lingodotdev.engine.httpx.AsyncClient.get")
+    async def test_whoami_server_error(self, mock_get):
         """Test whoami request with server error"""
         mock_response = Mock()
         mock_response.is_success = False
         mock_response.status_code = 500
         mock_response.reason_phrase = "Internal Server Error"
-        mock_post.return_value = mock_response
+        mock_response.text = "Server error details"
+        mock_get.return_value = mock_response
 
         with pytest.raises(RuntimeError, match="Server error"):
             await self.engine.whoami()
 
-    @patch("lingodotdev.engine.httpx.AsyncClient.post")
-    async def test_whoami_no_email(self, mock_post):
+    @patch("lingodotdev.engine.httpx.AsyncClient.get")
+    async def test_whoami_no_email(self, mock_get):
         """Test whoami request with no email in response"""
         mock_response = Mock()
         mock_response.is_success = True
         mock_response.status_code = 200
         mock_response.json.return_value = {}
-        mock_post.return_value = mock_response
+        mock_get.return_value = mock_response
 
         result = await self.engine.whoami()
 
@@ -532,15 +777,15 @@ class TestLingoDotDevEngine:
         """Test exponential backoff delay calculation"""
         # Test exponential progression: base_delay * (2 ^ attempt)
         # Using engine with retry_base_delay=0.1 for predictable testing
-        
+
         # Attempt 0: 0.1 * (2^0) = 0.1
         delay_0 = self.engine._calculate_retry_delay(0, None)
         assert 0.1 <= delay_0 <= 0.11  # 0.1 + 10% jitter
-        
+
         # Attempt 1: 0.1 * (2^1) = 0.2
         delay_1 = self.engine._calculate_retry_delay(1, None)
         assert 0.2 <= delay_1 <= 0.22  # 0.2 + 10% jitter
-        
+
         # Attempt 2: 0.1 * (2^2) = 0.4
         delay_2 = self.engine._calculate_retry_delay(2, None)
         assert 0.4 <= delay_2 <= 0.44  # 0.4 + 10% jitter
@@ -552,10 +797,10 @@ class TestLingoDotDevEngine:
         for _ in range(10):
             delay = self.engine._calculate_retry_delay(0, None)
             delays.append(delay)
-        
+
         # All delays should be different due to jitter (very high probability)
         assert len(set(delays)) > 1, "Jitter should create variation in delays"
-        
+
         # All delays should be within expected range (base_delay + 0-10% jitter)
         for delay in delays:
             assert 0.1 <= delay <= 0.11  # 0.1 + 10% jitter
@@ -564,12 +809,12 @@ class TestLingoDotDevEngine:
         """Test delay calculation with 429 Retry-After header"""
         mock_response = Mock()
         mock_response.status_code = 429
-        mock_response.headers = {'retry-after': '5.0'}
-        
+        mock_response.headers = {"retry-after": "5.0"}
+
         # For attempt 0, exponential backoff would be 0.1, but Retry-After is 5.0
         delay = self.engine._calculate_retry_delay(0, mock_response)
         assert 5.0 <= delay <= 5.5  # 5.0 + 10% jitter
-        
+
         # For attempt 3, exponential backoff would be 0.8, still less than Retry-After
         delay = self.engine._calculate_retry_delay(3, mock_response)
         assert 5.0 <= delay <= 5.5  # 5.0 + 10% jitter
@@ -578,8 +823,8 @@ class TestLingoDotDevEngine:
         """Test that larger of Retry-After and exponential backoff is used"""
         mock_response = Mock()
         mock_response.status_code = 429
-        mock_response.headers = {'retry-after': '0.05'}  # Very small Retry-After
-        
+        mock_response.headers = {"retry-after": "0.05"}  # Very small Retry-After
+
         # For attempt 2, exponential backoff would be 0.4, larger than Retry-After 0.05
         delay = self.engine._calculate_retry_delay(2, mock_response)
         assert 0.4 <= delay <= 0.44  # Exponential backoff wins
@@ -588,8 +833,8 @@ class TestLingoDotDevEngine:
         """Test handling of invalid Retry-After header values"""
         mock_response = Mock()
         mock_response.status_code = 429
-        mock_response.headers = {'retry-after': 'invalid'}
-        
+        mock_response.headers = {"retry-after": "invalid"}
+
         # Should fall back to exponential backoff when Retry-After is invalid
         delay = self.engine._calculate_retry_delay(1, mock_response)
         assert 0.2 <= delay <= 0.22  # 0.2 + 10% jitter (exponential backoff)
@@ -599,7 +844,7 @@ class TestLingoDotDevEngine:
         mock_response = Mock()
         mock_response.status_code = 429
         mock_response.headers = {}  # No retry-after header
-        
+
         # Should use exponential backoff when Retry-After is missing
         delay = self.engine._calculate_retry_delay(1, mock_response)
         assert 0.2 <= delay <= 0.22  # 0.2 + 10% jitter
@@ -608,31 +853,37 @@ class TestLingoDotDevEngine:
         """Test delay calculation for non-429 responses (should ignore Retry-After)"""
         mock_response = Mock()
         mock_response.status_code = 500
-        mock_response.headers = {'retry-after': '10.0'}
-        
+        mock_response.headers = {"retry-after": "10.0"}
+
         # Should ignore Retry-After for non-429 responses
         delay = self.engine._calculate_retry_delay(1, mock_response)
         assert 0.2 <= delay <= 0.22  # 0.2 + 10% jitter (exponential backoff only)
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_make_request_with_retry_success_first_attempt(self, mock_sleep, mock_post):
+    async def test_make_request_with_retry_success_first_attempt(
+        self, mock_sleep, mock_post
+    ):
         """Test successful request on first attempt (no retries needed)"""
         mock_response = Mock()
         mock_response.status_code = 200
         mock_post.return_value = mock_response
-        
+
         result = await self.engine._make_request_with_retry(
             "https://api.test.com/test", {"data": "test"}
         )
-        
+
         assert result == mock_response
-        mock_post.assert_called_once_with("https://api.test.com/test", json={"data": "test"})
+        mock_post.assert_called_once_with(
+            "https://api.test.com/test", json={"data": "test"}
+        )
         mock_sleep.assert_not_called()  # No retries needed
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_make_request_with_retry_success_after_retry(self, mock_sleep, mock_post):
+    async def test_make_request_with_retry_success_after_retry(
+        self, mock_sleep, mock_post
+    ):
         """Test successful request after one retry"""
         # First call returns 500 (retryable), second call returns 200 (success)
         mock_response_error = Mock()
@@ -640,79 +891,95 @@ class TestLingoDotDevEngine:
         mock_response_success = Mock()
         mock_response_success.status_code = 200
         mock_post.side_effect = [mock_response_error, mock_response_success]
-        
+
         result = await self.engine._make_request_with_retry(
             "https://api.test.com/test", {"data": "test"}
         )
-        
+
         assert result == mock_response_success
         assert mock_post.call_count == 2
         mock_sleep.assert_called_once()  # One retry delay
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_make_request_with_retry_exhausted_http_errors(self, mock_sleep, mock_post):
+    async def test_make_request_with_retry_exhausted_http_errors(
+        self, mock_sleep, mock_post
+    ):
         """Test retry exhaustion with HTTP errors"""
         # All attempts return 500 (retryable error)
         mock_response = Mock()
         mock_response.status_code = 500
         mock_post.return_value = mock_response
-        
+
         # Should retry max_attempts times, then return the final response
         result = await self.engine._make_request_with_retry(
             "https://api.test.com/test", {"data": "test"}
         )
-        
+
         assert result == mock_response  # Returns final response even if it's an error
-        assert mock_post.call_count == self.engine.config.retry_max_attempts + 1  # 3 total attempts
-        assert mock_sleep.call_count == self.engine.config.retry_max_attempts  # 2 retry delays
+        assert (
+            mock_post.call_count == self.engine.config.retry_max_attempts + 1
+        )  # 3 total attempts
+        assert (
+            mock_sleep.call_count == self.engine.config.retry_max_attempts
+        )  # 2 retry delays
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_make_request_with_retry_exhausted_network_errors(self, mock_sleep, mock_post):
+    async def test_make_request_with_retry_exhausted_network_errors(
+        self, mock_sleep, mock_post
+    ):
         """Test retry exhaustion with network errors"""
         # All attempts raise RequestError
         mock_post.side_effect = httpx.RequestError("Connection timeout")
-        
+
         with pytest.raises(RuntimeError, match="Request failed after 3 attempts"):
             await self.engine._make_request_with_retry(
                 "https://api.test.com/test", {"data": "test"}
             )
-        
-        assert mock_post.call_count == self.engine.config.retry_max_attempts + 1  # 3 total attempts
-        assert mock_sleep.call_count == self.engine.config.retry_max_attempts  # 2 retry delays
+
+        assert (
+            mock_post.call_count == self.engine.config.retry_max_attempts + 1
+        )  # 3 total attempts
+        assert (
+            mock_sleep.call_count == self.engine.config.retry_max_attempts
+        )  # 2 retry delays
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_make_request_with_retry_non_retryable_error(self, mock_sleep, mock_post):
+    async def test_make_request_with_retry_non_retryable_error(
+        self, mock_sleep, mock_post
+    ):
         """Test immediate failure with non-retryable errors"""
         mock_response = Mock()
         mock_response.status_code = 400  # Non-retryable client error
         mock_post.return_value = mock_response
-        
+
         result = await self.engine._make_request_with_retry(
             "https://api.test.com/test", {"data": "test"}
         )
-        
+
         assert result == mock_response
         mock_post.assert_called_once()  # No retries for 4xx errors
         mock_sleep.assert_not_called()
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_make_request_with_retry_429_with_retry_after(self, mock_sleep, mock_post):
+    async def test_make_request_with_retry_429_with_retry_after(
+        self, mock_sleep, mock_post
+    ):
         """Test retry with 429 response and Retry-After header"""
         mock_response_429 = Mock()
         mock_response_429.status_code = 429
-        mock_response_429.headers = {'retry-after': '2.0'}
+        mock_response_429.headers = {"retry-after": "2.0"}
         mock_response_success = Mock()
         mock_response_success.status_code = 200
         mock_post.side_effect = [mock_response_429, mock_response_success]
-        
+
         result = await self.engine._make_request_with_retry(
             "https://api.test.com/test", {"data": "test"}
         )
-        
+
         assert result == mock_response_success
         assert mock_post.call_count == 2
         mock_sleep.assert_called_once()
@@ -725,19 +992,18 @@ class TestLingoDotDevEngine:
     async def test_make_request_with_retry_disabled(self, mock_sleep, mock_post):
         """Test behavior when retries are disabled (max_attempts=0)"""
         # Create engine with retries disabled
-        engine_no_retry = LingoDotDevEngine({
-            "api_key": "test_api_key",
-            "retry_max_attempts": 0
-        })
-        
+        engine_no_retry = LingoDotDevEngine(
+            {"api_key": "test_api_key", "retry_max_attempts": 0}
+        )
+
         mock_response = Mock()
         mock_response.status_code = 500  # Would normally be retryable
         mock_post.return_value = mock_response
-        
+
         result = await engine_no_retry._make_request_with_retry(
             "https://api.test.com/test", {"data": "test"}
         )
-        
+
         assert result == mock_response
         mock_post.assert_called_once()  # No retries when disabled
         mock_sleep.assert_not_called()
@@ -754,28 +1020,30 @@ class TestLingoDotDevEngine:
         mock_post.side_effect = [
             httpx.RequestError("Network error"),
             mock_response_500,
-            mock_response_success
+            mock_response_success,
         ]
-        
+
         result = await self.engine._make_request_with_retry(
             "https://api.test.com/test", {"data": "test"}
         )
-        
+
         assert result == mock_response_success
         assert mock_post.call_count == 3
         assert mock_sleep.call_count == 2  # Two retry delays
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_make_request_with_retry_error_message_format(self, mock_sleep, mock_post):
+    async def test_make_request_with_retry_error_message_format(
+        self, mock_sleep, mock_post
+    ):
         """Test error message format when retries are exhausted"""
         mock_post.side_effect = httpx.RequestError("Connection timeout")
-        
+
         with pytest.raises(RuntimeError) as exc_info:
             await self.engine._make_request_with_retry(
                 "https://api.test.com/test", {"data": "test"}
             )
-        
+
         error_message = str(exc_info.value)
         assert "Request failed after 3 attempts" in error_message
         assert "Connection timeout" in error_message
@@ -783,36 +1051,36 @@ class TestLingoDotDevEngine:
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
     @patch("time.time")
-    async def test_make_request_with_retry_timeout_exceeded(self, mock_time, mock_sleep, mock_post):
+    async def test_make_request_with_retry_timeout_exceeded(
+        self, mock_time, mock_sleep, mock_post
+    ):
         """Test timeout cap prevents excessive retry delays"""
         # Create engine with short timeout
-        engine = LingoDotDevEngine({
-            "api_key": "test_key", 
-            "retry_max_timeout": 2.0, 
-            "retry_base_delay": 1.0
-        })
-        
+        engine = LingoDotDevEngine(
+            {"api_key": "test_key", "retry_max_timeout": 2.0, "retry_base_delay": 1.0}
+        )
+
         # Mock time progression: start at 0, then simulate time passing
         # First call: start time (0.0)
         # Second call: check after first attempt (1.8s elapsed)
         # The next delay would be ~2s, so 1.8 + 2 > 2.0 timeout
         mock_time.side_effect = [0.0, 1.8, 1.8]
-        
+
         # All attempts return 500 (retryable error)
         mock_response = Mock()
         mock_response.is_success = False
         mock_response.status_code = 500
         mock_post.return_value = mock_response
-        
+
         with pytest.raises(RuntimeError) as exc_info:
             await engine._make_request_with_retry(
                 "https://api.test.com/test", {"data": "test"}
             )
-        
+
         error_message = str(exc_info.value)
         assert "timeout exceeded" in error_message
         assert "1.8s" in error_message
-        
+
         # Should only make 1 attempt before timeout check prevents retry
         assert mock_post.call_count == 1
 
@@ -823,41 +1091,42 @@ class TestLingoDotDevEngine:
         mock_response.is_success = True
         mock_response.json.return_value = {"data": {"key": "translated_value"}}
         mock_retry_wrapper.return_value = mock_response
-        
+
         result = await self.engine._localize_chunk(
-            "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+            "en", "es", {"data": {"key": "value"}}, False
         )
-        
+
         assert result == {"key": "translated_value"}
         mock_retry_wrapper.assert_called_once()
         # Verify the correct URL and request data were passed
         call_args = mock_retry_wrapper.call_args
-        assert call_args[0][0].endswith("/i18n")  # URL
+        assert call_args[0][0].endswith("/process/localize")  # URL
         assert "data" in call_args[0][1]  # request_data
 
     @patch("lingodotdev.engine.LingoDotDevEngine._make_request_with_retry")
     async def test_localize_chunk_retry_disabled_behavior(self, mock_retry_wrapper):
         """Test that _localize_chunk works when retries are disabled"""
         # Create engine with retries disabled
-        engine_no_retry = LingoDotDevEngine({
-            "api_key": "test_api_key",
-            "retry_max_attempts": 0
-        })
-        
+        engine_no_retry = LingoDotDevEngine(
+            {"api_key": "test_api_key", "retry_max_attempts": 0}
+        )
+
         mock_response = Mock()
         mock_response.is_success = True
         mock_response.json.return_value = {"data": {"key": "translated_value"}}
         mock_retry_wrapper.return_value = mock_response
-        
+
         result = await engine_no_retry._localize_chunk(
-            "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+            "en", "es", {"data": {"key": "value"}}, False
         )
-        
+
         assert result == {"key": "translated_value"}
         mock_retry_wrapper.assert_called_once()
 
     @patch("lingodotdev.engine.LingoDotDevEngine._make_request_with_retry")
-    async def test_localize_chunk_existing_error_handling_preserved(self, mock_retry_wrapper):
+    async def test_localize_chunk_existing_error_handling_preserved(
+        self, mock_retry_wrapper
+    ):
         """Test that existing error handling in _localize_chunk is preserved"""
         # Test server error handling
         mock_response = Mock()
@@ -866,48 +1135,52 @@ class TestLingoDotDevEngine:
         mock_response.reason_phrase = "Internal Server Error"
         mock_response.text = "Server error details"
         mock_retry_wrapper.return_value = mock_response
-        
+
         with pytest.raises(RuntimeError, match="Server error"):
             await self.engine._localize_chunk(
-                "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+                "en", "es", {"data": {"key": "value"}}, False
             )
 
     @patch("lingodotdev.engine.LingoDotDevEngine._make_request_with_retry")
-    async def test_localize_chunk_streaming_error_handling_preserved(self, mock_retry_wrapper):
+    async def test_localize_chunk_streaming_error_handling_preserved(
+        self, mock_retry_wrapper
+    ):
         """Test that streaming error handling in _localize_chunk is preserved"""
         mock_response = Mock()
         mock_response.is_success = True
         mock_response.json.return_value = {"error": "Streaming error occurred"}
         mock_retry_wrapper.return_value = mock_response
-        
+
         with pytest.raises(RuntimeError, match="Streaming error occurred"):
             await self.engine._localize_chunk(
-                "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+                "en", "es", {"data": {"key": "value"}}, False
             )
 
     @patch("lingodotdev.engine.LingoDotDevEngine._make_request_with_retry")
-    async def test_localize_chunk_request_data_format_unchanged(self, mock_retry_wrapper):
+    async def test_localize_chunk_request_data_format_unchanged(
+        self, mock_retry_wrapper
+    ):
         """Test that request data format passed to retry wrapper is unchanged"""
         mock_response = Mock()
         mock_response.is_success = True
         mock_response.json.return_value = {"data": {"key": "value"}}
         mock_retry_wrapper.return_value = mock_response
-        
+
         await self.engine._localize_chunk(
-            "en", "es", 
-            {"data": {"key": "value"}, "reference": {"es": {"key": "valor"}}}, 
-            "test_workflow", 
-            True
+            "en",
+            "es",
+            {"data": {"key": "value"}, "reference": {"es": {"key": "valor"}}},
+            True,
         )
-        
+
         # Verify request data structure
         call_args = mock_retry_wrapper.call_args
         request_data = call_args[0][1]
-        
-        assert request_data["params"]["workflowId"] == "test_workflow"
+
+        assert request_data["sessionId"] == self.engine._session_id
         assert request_data["params"]["fast"] is True
-        assert request_data["locale"]["source"] == "en"
-        assert request_data["locale"]["target"] == "es"
+        assert request_data["sourceLocale"] == "en"
+        assert request_data["targetLocale"] == "es"
         assert request_data["data"] == {"key": "value"}
         assert request_data["reference"] == {"es": {"key": "valor"}}
 
@@ -921,18 +1194,22 @@ class TestLingoDotDevEngine:
         mock_response_error.status_code = 500
         mock_response_error.reason_phrase = "Internal Server Error"
         mock_response_error.text = "Server temporarily unavailable"
-        
+
         mock_response_success = Mock()
         mock_response_success.is_success = True
         mock_response_success.status_code = 200
         mock_response_success.json.return_value = {"data": {"key": "translated"}}
-        
-        mock_post.side_effect = [mock_response_error, mock_response_error, mock_response_success]
-        
+
+        mock_post.side_effect = [
+            mock_response_error,
+            mock_response_error,
+            mock_response_success,
+        ]
+
         result = await self.engine._localize_chunk(
-            "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+            "en", "es", {"data": {"key": "value"}}, False
         )
-        
+
         assert result == {"key": "translated"}
         assert mock_post.call_count == 3  # Two failures + one success
         assert mock_sleep.call_count == 2  # Two retry delays
@@ -946,35 +1223,33 @@ class TestLingoDotDevEngine:
         mock_response_success.is_success = True
         mock_response_success.status_code = 200
         mock_response_success.json.return_value = {"data": {"key": "translated"}}
-        
+
         mock_post.side_effect = [
             httpx.RequestError("Connection timeout"),
-            mock_response_success
+            mock_response_success,
         ]
-        
+
         result = await self.engine._localize_chunk(
-            "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+            "en", "es", {"data": {"key": "value"}}, False
         )
-        
+
         assert result == {"key": "translated"}
         assert mock_post.call_count == 2
         assert mock_sleep.call_count == 1
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_retry_behavior_4xx_client_errors_no_retry(self, mock_sleep, mock_post):
+    async def test_retry_behavior_4xx_client_errors_no_retry(
+        self, mock_sleep, mock_post
+    ):
         """Test that 4xx client errors (except 429) are not retried"""
-        mock_response = Mock()
-        mock_response.is_success = False
-        mock_response.status_code = 400
-        mock_response.reason_phrase = "Bad Request"
-        mock_post.return_value = mock_response
-        
+        mock_post.return_value = httpx.Response(400, text="Bad Request")
+
         with pytest.raises(ValueError, match="Invalid request"):
             await self.engine._localize_chunk(
-                "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+                "en", "es", {"data": {"key": "value"}}, False
             )
-        
+
         mock_post.assert_called_once()  # No retries for 4xx errors
         mock_sleep.assert_not_called()
 
@@ -987,19 +1262,19 @@ class TestLingoDotDevEngine:
         mock_response_429.status_code = 429
         mock_response_429.reason_phrase = "Too Many Requests"
         mock_response_429.text = "Rate limit exceeded"
-        mock_response_429.headers = {'retry-after': '1.5'}
-        
+        mock_response_429.headers = {"retry-after": "1.5"}
+
         mock_response_success = Mock()
         mock_response_success.is_success = True
         mock_response_success.status_code = 200
         mock_response_success.json.return_value = {"data": {"key": "translated"}}
-        
+
         mock_post.side_effect = [mock_response_429, mock_response_success]
-        
+
         result = await self.engine._localize_chunk(
-            "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+            "en", "es", {"data": {"key": "value"}}, False
         )
-        
+
         assert result == {"key": "translated"}
         assert mock_post.call_count == 2
         mock_sleep.assert_called_once()
@@ -1009,7 +1284,9 @@ class TestLingoDotDevEngine:
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_retry_behavior_exponential_backoff_progression(self, mock_sleep, mock_post):
+    async def test_retry_behavior_exponential_backoff_progression(
+        self, mock_sleep, mock_post
+    ):
         """Test exponential backoff delay progression"""
         # All attempts return 500 to test delay progression
         mock_response = Mock()
@@ -1018,15 +1295,15 @@ class TestLingoDotDevEngine:
         mock_response.reason_phrase = "Internal Server Error"
         mock_response.text = "Server error"
         mock_post.return_value = mock_response
-        
+
         with pytest.raises(RuntimeError, match="Server error"):
             await self.engine._localize_chunk(
-                "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+                "en", "es", {"data": {"key": "value"}}, False
             )
-        
+
         assert mock_post.call_count == 3  # max_attempts + 1
         assert mock_sleep.call_count == 2  # Two retry delays
-        
+
         # Verify exponential backoff progression (with jitter tolerance)
         delays = [call[0][0] for call in mock_sleep.call_args_list]
         # Attempt 0: base_delay * (2^0) = 0.1, Attempt 1: base_delay * (2^1) = 0.2
@@ -1036,7 +1313,9 @@ class TestLingoDotDevEngine:
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_retry_behavior_jitter_prevents_thundering_herd(self, mock_sleep, mock_post):
+    async def test_retry_behavior_jitter_prevents_thundering_herd(
+        self, mock_sleep, mock_post
+    ):
         """Test that jitter is applied to prevent thundering herd"""
         mock_response = Mock()
         mock_response.is_success = False
@@ -1044,21 +1323,21 @@ class TestLingoDotDevEngine:
         mock_response.reason_phrase = "Internal Server Error"
         mock_response.text = "Server error"
         mock_post.return_value = mock_response
-        
+
         delays = []
         # Run multiple times to collect jitter variations
         for _ in range(5):
             mock_sleep.reset_mock()
             mock_post.reset_mock()
-            
+
             with pytest.raises(RuntimeError):
                 await self.engine._localize_chunk(
-                    "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+                    "en", "es", {"data": {"key": "value"}}, False
                 )
-            
+
             if mock_sleep.call_args_list:
                 delays.append(mock_sleep.call_args_list[0][0][0])
-        
+
         # Verify jitter creates variation (very high probability)
         assert len(set(delays)) > 1, "Jitter should create variation in delays"
 
@@ -1067,12 +1346,12 @@ class TestLingoDotDevEngine:
     async def test_retry_behavior_exhaustion_error_message(self, mock_sleep, mock_post):
         """Test error message format when retries are exhausted"""
         mock_post.side_effect = httpx.RequestError("Connection failed")
-        
+
         with pytest.raises(RuntimeError) as exc_info:
             await self.engine._localize_chunk(
-                "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+                "en", "es", {"data": {"key": "value"}}, False
             )
-        
+
         error_message = str(exc_info.value)
         assert "Request failed after 3 attempts" in error_message
         assert "Connection failed" in error_message
@@ -1087,47 +1366,48 @@ class TestLingoDotDevEngine:
         mock_response_503.status_code = 503
         mock_response_503.reason_phrase = "Service Unavailable"
         mock_response_503.text = "Service temporarily unavailable"
-        
+
         mock_response_success = Mock()
         mock_response_success.is_success = True
         mock_response_success.status_code = 200
         mock_response_success.json.return_value = {"data": {"key": "translated"}}
-        
+
         mock_post.side_effect = [
             httpx.RequestError("Network error"),
             mock_response_503,
-            mock_response_success
+            mock_response_success,
         ]
-        
+
         result = await self.engine._localize_chunk(
-            "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+            "en", "es", {"data": {"key": "value"}}, False
         )
-        
+
         assert result == {"key": "translated"}
         assert mock_post.call_count == 3
         assert mock_sleep.call_count == 2
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_retry_behavior_disabled_max_attempts_zero(self, mock_sleep, mock_post):
+    async def test_retry_behavior_disabled_max_attempts_zero(
+        self, mock_sleep, mock_post
+    ):
         """Test that retry is disabled when max_attempts=0"""
-        engine_no_retry = LingoDotDevEngine({
-            "api_key": "test_api_key",
-            "retry_max_attempts": 0
-        })
-        
+        engine_no_retry = LingoDotDevEngine(
+            {"api_key": "test_api_key", "retry_max_attempts": 0}
+        )
+
         mock_response = Mock()
         mock_response.is_success = False
         mock_response.status_code = 500
         mock_response.reason_phrase = "Internal Server Error"
         mock_response.text = "Server error"
         mock_post.return_value = mock_response
-        
+
         with pytest.raises(RuntimeError, match="Server error"):
             await engine_no_retry._localize_chunk(
-                "en", "es", {"data": {"key": "value"}}, "workflow_id", False
+                "en", "es", {"data": {"key": "value"}}, False
             )
-        
+
         mock_post.assert_called_once()  # No retries when disabled
         mock_sleep.assert_not_called()
 
@@ -1136,29 +1416,36 @@ class TestLingoDotDevEngine:
         """Test that retry works with concurrent processing (each request retries independently)"""
         # Mock _localize_chunk to simulate retry behavior
         call_count = 0
+
         async def mock_chunk_with_retry(*args, **kwargs):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
                 # First call fails (simulates retry happening internally)
-                raise RuntimeError("Request failed after 2 attempts: Connection timeout")
+                raise RuntimeError(
+                    "Request failed after 2 attempts: Connection timeout"
+                )
             else:
                 # Subsequent calls succeed
                 return {"key": f"translated_{call_count}"}
-        
+
         mock_localize_chunk.side_effect = mock_chunk_with_retry
-        
+
         # Create a payload that will be chunked
         large_payload = {f"key{i}": f"value{i}" for i in range(3)}
-        
+
         # Create mock params object
-        mock_params = type("MockParams", (), {
-            "source_locale": "en",
-            "target_locale": "es", 
-            "fast": False,
-            "reference": None,
-        })()
-        
+        mock_params = type(
+            "MockParams",
+            (),
+            {
+                "source_locale": "en",
+                "target_locale": "es",
+                "fast": False,
+                "reference": None,
+            },
+        )()
+
         # Test concurrent mode - should handle failures independently
         with pytest.raises(RuntimeError, match="Request failed after 2 attempts"):
             await self.engine._localize_raw(
@@ -1166,7 +1453,7 @@ class TestLingoDotDevEngine:
                 mock_params,
                 concurrent=True,
             )
-        
+
         # Should have called _localize_chunk (retry logic is internal to each chunk)
         assert mock_localize_chunk.call_count > 0
 
@@ -1179,25 +1466,24 @@ class TestLingoDotDevEngine:
         mock_response_error.status_code = 503
         mock_response_error.reason_phrase = "Service Unavailable"
         mock_response_error.text = "Service temporarily unavailable"
-        
+
         mock_response_success = Mock()
         mock_response_success.is_success = True
         mock_response_success.status_code = 200
         mock_response_success.json.return_value = {"data": {"text": "translated"}}
-        
+
         mock_post.side_effect = [mock_response_error, mock_response_success]
-        
+
         # Test with context manager
         async with LingoDotDevEngine({"api_key": "test_api_key"}) as engine:
             result = await engine.localize_text(
-                "Hello world",
-                {"source_locale": "en", "target_locale": "es"}
+                "Hello world", {"source_locale": "en", "target_locale": "es"}
             )
-            
+
             assert result == "translated"
             assert mock_post.call_count == 2  # One retry
             assert mock_sleep.call_count == 1
-            
+
             # Verify client is still properly managed
             assert engine._client is not None
             assert not engine._client.is_closed
@@ -1211,28 +1497,31 @@ class TestLingoDotDevEngine:
         mock_response_error.status_code = 502
         mock_response_error.reason_phrase = "Bad Gateway"
         mock_response_error.text = "Gateway error"
-        
+
         mock_response_success = Mock()
         mock_response_success.is_success = True
         mock_response_success.status_code = 200
-        mock_response_success.json.return_value = {"data": {"key1": "value1", "key2": "value2"}}
-        
+        mock_response_success.json.return_value = {
+            "data": {"key1": "value1", "key2": "value2"}
+        }
+
         mock_post.side_effect = [mock_response_error, mock_response_success]
-        
+
         progress_calls = []
+
         def progress_callback(progress, source_chunk, processed_chunk):
             progress_calls.append((progress, len(source_chunk), len(processed_chunk)))
-        
+
         result = await self.engine.localize_object(
             {"key1": "value1", "key2": "value2"},
             {"source_locale": "en", "target_locale": "es"},
-            progress_callback=progress_callback
+            progress_callback=progress_callback,
         )
-        
+
         assert result == {"key1": "value1", "key2": "value2"}
         assert mock_post.call_count == 2  # One retry
         assert mock_sleep.call_count == 1
-        
+
         # Progress callback should only be called once (after successful completion)
         assert len(progress_calls) == 1
         assert progress_calls[0][0] == 100  # 100% completion
@@ -1248,22 +1537,19 @@ class TestLingoDotDevEngine:
         mock_response_error.status_code = 500
         mock_response_error.reason_phrase = "Internal Server Error"
         mock_response_error.text = "Server error"
-        
+
         mock_response_success = Mock()
         mock_response_success.is_success = True
         mock_response_success.status_code = 200
         mock_response_success.json.return_value = {"data": {"text": "hola mundo"}}
-        
+
         mock_post.side_effect = [mock_response_error, mock_response_success]
-        
+
         # Test quick_translate class method
         result = await LingoDotDevEngine.quick_translate(
-            "hello world",
-            api_key="test_api_key",
-            target_locale="es",
-            fast=True
+            "hello world", api_key="test_api_key", target_locale="es", fast=True
         )
-        
+
         assert result == "hola mundo"
         assert mock_post.call_count == 2  # One retry
         assert mock_sleep.call_count == 1
@@ -1277,28 +1563,24 @@ class TestLingoDotDevEngine:
         mock_response_error.status_code = 503
         mock_response_error.reason_phrase = "Service Unavailable"
         mock_response_error.text = "Service temporarily unavailable"
-        
+
         mock_response_success = Mock()
         mock_response_success.is_success = True
         mock_response_success.status_code = 200
         mock_response_success.json.return_value = {"data": {"text": "hola"}}
-        
+
         # First target locale fails once then succeeds, second succeeds immediately
         mock_post.side_effect = [
             mock_response_error,  # First locale, first attempt
             mock_response_success,  # First locale, second attempt
             mock_response_success,  # Second locale, first attempt
         ]
-        
+
         result = await self.engine.batch_localize_text(
             "hello",
-            {
-                "source_locale": "en",
-                "target_locales": ["es", "fr"],
-                "fast": True
-            }
+            {"source_locale": "en", "target_locales": ["es", "fr"], "fast": True},
         )
-        
+
         assert result == ["hola", "hola"]  # Both should succeed
         assert mock_post.call_count == 3  # One retry + two successes
         assert mock_sleep.call_count == 1  # One retry delay
@@ -1307,49 +1589,52 @@ class TestLingoDotDevEngine:
         """Test that all existing functionality still works with retry integration"""
         # This is a meta-test that verifies backward compatibility
         # The actual verification is done by running the existing test suite
-        
+
         # Test basic engine initialization
         engine = LingoDotDevEngine({"api_key": "test_key"})
         assert engine.config.api_key == "test_key"
         assert engine.config.retry_max_attempts == 3  # Default value
         assert engine.config.retry_base_delay == 1.0  # Default value
-        
+
         # Test that retry can be disabled
-        engine_no_retry = LingoDotDevEngine({
-            "api_key": "test_key",
-            "retry_max_attempts": 0
-        })
+        engine_no_retry = LingoDotDevEngine(
+            {"api_key": "test_key", "retry_max_attempts": 0}
+        )
         assert engine_no_retry.config.retry_max_attempts == 0
-        
+
         # Test that all helper methods exist
-        assert hasattr(engine, '_should_retry_response')
-        assert hasattr(engine, '_calculate_retry_delay')
-        assert hasattr(engine, '_make_request_with_retry')
-        
+        assert hasattr(engine, "_should_retry_response")
+        assert hasattr(engine, "_calculate_retry_delay")
+        assert hasattr(engine, "_make_request_with_retry")
+
         # Test that existing methods still exist
-        assert hasattr(engine, 'localize_text')
-        assert hasattr(engine, 'localize_object')
-        assert hasattr(engine, 'localize_chat')
-        assert hasattr(engine, 'batch_localize_text')
-        assert hasattr(engine, 'recognize_locale')
-        assert hasattr(engine, 'whoami')
+        assert hasattr(engine, "localize_text")
+        assert hasattr(engine, "localize_object")
+        assert hasattr(engine, "localize_chat")
+        assert hasattr(engine, "batch_localize_text")
+        assert hasattr(engine, "recognize_locale")
+        assert hasattr(engine, "whoami")
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     @patch("asyncio.sleep")
-    async def test_retry_preserves_original_behavior_on_success(self, mock_sleep, mock_post):
+    async def test_retry_preserves_original_behavior_on_success(
+        self, mock_sleep, mock_post
+    ):
         """Test that retry logic doesn't affect normal successful operations"""
         mock_response = Mock()
         mock_response.is_success = True
         mock_response.status_code = 200
-        mock_response.json.return_value = {"data": {"greeting": "hola", "farewell": "adiós"}}
+        mock_response.json.return_value = {
+            "data": {"greeting": "hola", "farewell": "adiós"}
+        }
         mock_post.return_value = mock_response
-        
+
         # Test that normal operations work exactly as before
         result = await self.engine.localize_object(
             {"greeting": "hello", "farewell": "goodbye"},
-            {"source_locale": "en", "target_locale": "es"}
+            {"source_locale": "en", "target_locale": "es"},
         )
-        
+
         assert result == {"greeting": "hola", "farewell": "adiós"}
         mock_post.assert_called_once()  # No retries needed for success
         mock_sleep.assert_not_called()  # No delays for successful requests
@@ -1361,36 +1646,139 @@ class TestIntegration:
 
     def setup_method(self):
         """Set up test fixtures"""
-        self.config = {"api_key": "test_api_key", "api_url": "https://api.test.com"}
+        self.config = {
+            "api_key": "test_api_key",
+            "engine_id": "my-engine-id",
+        }
         self.engine = LingoDotDevEngine(self.config)
+
+    def teardown_method(self):
+        """Clean up engine client"""
+        if self.engine._client and not self.engine._client.is_closed:
+            asyncio.run(self.engine.close())
+
+    def test_default_api_url(self):
+        """Test that default api_url is api.lingo.dev"""
+        assert self.engine.config.api_url == "https://api.lingo.dev"
+        assert self.engine.config.engine_id == "my-engine-id"
+
+    def test_explicit_api_url_preserved(self):
+        """Test that explicit api_url is preserved"""
+        engine = LingoDotDevEngine(
+            {
+                "api_key": "key",
+                "engine_id": "eng",
+                "api_url": "https://custom.api.com",
+            }
+        )
+        assert engine.config.api_url == "https://custom.api.com"
+
+    def test_session_id_generated(self):
+        """Test that session_id is generated on init"""
+        assert self.engine._session_id
+        assert isinstance(self.engine._session_id, str)
+
+    async def test_ensure_client_uses_x_api_key(self):
+        """Test that engine uses X-API-Key header"""
+        await self.engine._ensure_client()
+        assert self.engine._client is not None
+        assert self.engine._client.headers.get("x-api-key") == "test_api_key"
+        assert "authorization" not in self.engine._client.headers
+        await self.engine.close()
+
+    @patch("lingodotdev.engine.httpx.AsyncClient.post")
+    async def test_localize_chunk_url_and_body(self, mock_post):
+        """Test localize chunk uses correct URL and body format"""
+        mock_post.return_value = httpx.Response(
+            200, json={"data": {"key": "translated"}}
+        )
+
+        await self.engine._localize_chunk(
+            "en",
+            "es",
+            {"data": {"key": "value"}, "reference": {"es": {"key": "ref"}}},
+            True,
+        )
+
+        call_args = mock_post.call_args
+        url = call_args[0][0]
+        assert url == "https://api.lingo.dev/process/localize"
+
+        body = call_args[1]["json"]
+        assert body["sourceLocale"] == "en"
+        assert body["targetLocale"] == "es"
+        assert body["params"] == {"fast": True}
+        assert body["data"] == {"key": "value"}
+        assert body["sessionId"] == self.engine._session_id
+        assert body["engineId"] == "my-engine-id"
+        assert body["reference"] == {"es": {"key": "ref"}}
+
+    @patch("lingodotdev.engine.httpx.AsyncClient.post")
+    async def test_recognize_locale_url(self, mock_post):
+        """Test recognize_locale uses correct URL"""
+        mock_post.return_value = httpx.Response(200, json={"locale": "es"})
+
+        await self.engine.recognize_locale("Hola mundo")
+
+        url = mock_post.call_args[0][0]
+        assert url == "https://api.lingo.dev/process/recognize"
+
+    @patch("lingodotdev.engine.httpx.AsyncClient.get")
+    async def test_whoami(self, mock_get):
+        """Test whoami calls GET /users/me"""
+        mock_get.return_value = httpx.Response(
+            200, json={"id": "usr_abc", "email": "user@example.com"}
+        )
+
+        result = await self.engine.whoami()
+
+        assert result == {"email": "user@example.com", "id": "usr_abc"}
+        url = mock_get.call_args[0][0]
+        assert url == "https://api.lingo.dev/users/me"
 
     @patch("lingodotdev.engine.httpx.AsyncClient.post")
     async def test_full_localization_workflow(self, mock_post):
-        """Test full localization workflow"""
-        # Mock the API response
-        mock_response = Mock()
-        mock_response.is_success = True
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "data": {"greeting": "hola", "farewell": "adiós"}
-        }
-        mock_post.return_value = mock_response
+        """Test full localization workflow via localize_object"""
+        mock_post.return_value = httpx.Response(
+            200, json={"data": {"greeting": "hola"}}
+        )
 
-        # Test object localization
         result = await self.engine.localize_object(
-            {"greeting": "hello", "farewell": "goodbye"},
+            {"greeting": "hello"},
             {"source_locale": "en", "target_locale": "es", "fast": True},
         )
 
-        assert result == {"greeting": "hola", "farewell": "adiós"}
+        assert result == {"greeting": "hola"}
 
-        # Verify the API was called with correct parameters
-        mock_post.assert_called_once()
         call_args = mock_post.call_args
-        assert call_args[0][0].endswith("/i18n")
+        url = call_args[0][0]
+        assert url == "https://api.lingo.dev/process/localize"
 
-        request_data = call_args[1]["json"]
-        assert request_data["locale"]["source"] == "en"
-        assert request_data["locale"]["target"] == "es"
-        assert request_data["params"]["fast"] is True
-        assert request_data["data"] == {"greeting": "hello", "farewell": "goodbye"}
+        body = call_args[1]["json"]
+        assert body["sourceLocale"] == "en"
+        assert body["targetLocale"] == "es"
+        assert body["engineId"] == "my-engine-id"
+        assert "sessionId" in body
+
+    @patch("lingodotdev.engine.httpx.AsyncClient.post")
+    async def test_localize_without_engine_id(self, mock_post):
+        """Test localization without engine_id omits engineId from body"""
+        engine = LingoDotDevEngine({"api_key": "test_api_key"})
+
+        mock_post.return_value = httpx.Response(
+            200, json={"data": {"greeting": "hola"}}
+        )
+
+        result = await engine.localize_object(
+            {"greeting": "hello"},
+            {"source_locale": "en", "target_locale": "es", "fast": True},
+        )
+
+        assert result == {"greeting": "hola"}
+
+        call_args = mock_post.call_args
+        url = call_args[0][0]
+        assert url == "https://api.lingo.dev/process/localize"
+
+        body = call_args[1]["json"]
+        assert "engineId" not in body
